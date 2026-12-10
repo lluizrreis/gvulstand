@@ -252,3 +252,66 @@ def test_api_sync_enqueue_background(client, auth_headers, test_group):
     job_res = client.get(f"/api/jobs/{job_id}", headers=auth_headers)
     assert job_res.status_code == 200
     assert job_res.json()["job_type"] == "api_sync"
+
+
+def test_streaming_parse_nessus_csv_file_encodings_and_multiline(tmp_path):
+    """Valida o parser em streaming via arquivo com UTF-8 BOM, CP1252 e campos multilinhas com e sem aspas."""
+    from app.services.parser_nessus import parse_nessus_csv_file
+
+    # 1. Arquivo em CP1252 com acentuação pt-BR e quebras de linha dentro de aspas (incluindo linha começando por número)
+    cp1252_csv = (
+        "Plugin ID;CVE;CVSS3 Base Score;Risk;IP Address;Protocol;Port;Name;Synopsis;Description;Solution;See Also;Plugin Output\r\n"
+        '100464;CVE-2017-0144;9.8;Critical;10.20.30.40;tcp;445;Execução Remota SMBv1;Serviço vulnerável;"Descrição em múltiplas\r\n'
+        '445; linha interna dentro de aspas que não deve quebrar registro\r\n'
+        'Correção obrigatória.";Aplicar atualização MS17-010;;Saída detalhada\r\n'
+        "100465;;5.3;Medium;10.20.30.41;tcp;22;Algoritmos SSH Fracos;Configuração fraca;Texto sem aspas\r\n"
+        "com continuação na linha seguinte;Desativar CBC;;hmac-md5 habilitado\r\n"
+    )
+    cp1252_file = tmp_path / "scan_cp1252.csv"
+    cp1252_file.write_bytes(cp1252_csv.encode("cp1252"))
+
+    parsed = parse_nessus_csv_file(str(cp1252_file))
+    assert len(parsed["hosts"]) == 2
+    assert len(parsed["findings"]) == 2
+    assert parsed["stats"]["critical_count"] == 1
+    assert parsed["stats"]["medium_count"] == 1
+    crit_finding = [f for f in parsed["findings"] if f["plugin_id"] == "100464"][0]
+    assert "Execução Remota SMBv1" in crit_finding["plugin_name"]
+    assert "Correção obrigatória." in crit_finding["description"]
+
+    # 2. Arquivo UTF-8 com BOM
+    utf8_bom_file = tmp_path / "scan_utf8_bom.csv"
+    utf8_bom_file.write_bytes(b"\xef\xbb\xbf" + SAMPLE_NESSUS_CSV.encode("utf-8"))
+    parsed_bom = parse_nessus_csv_file(str(utf8_bom_file))
+    assert len(parsed_bom["findings"]) == 3
+
+
+def test_upload_exceeding_max_size_returns_413_and_cleans_up(client, auth_headers, test_group, monkeypatch):
+    """Garante retorno HTTP 413 em pt-BR e remoção do arquivo parcial quando o CSV excede MAX_UPLOAD_SIZE_MB."""
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "MAX_UPLOAD_SIZE_MB", 1)
+    before_files = set(os.listdir(settings.UPLOAD_FOLDER))
+
+    # Gera payload > 1 MB (~1.2 MB)
+    header = "Plugin ID,CVE,CVSS v3.0 Base Score,Risk,Host,Protocol,Port,Name,Synopsis,Description,Solution,See Also,Plugin Output\n"
+    row = "10001,CVE-2023-1234,9.8,Critical,192.168.10.50,tcp,443,OpenSSL RCE,Synopsis," + ("A" * 1024) + ",Upgrade,https://openssl.org,Output\n"
+    oversized_bytes = (header + (row * 1150)).encode("utf-8")
+    assert len(oversized_bytes) > 1024 * 1024
+
+    files = {"file": ("oversized_test_scan.csv", oversized_bytes, "text/csv")}
+    data = {
+        "asset_group_id": str(test_group),
+        "scan_name": "Scan Acima do Limite",
+        "scan_type": "baseline",
+        "async_mode": "true"
+    }
+
+    res = client.post("/api/scans/upload", files=files, data=data, headers=auth_headers)
+    assert res.status_code == 413
+    assert "excede o tamanho máximo permitido de 1 MB" in res.json()["detail"]
+
+    after_files = set(os.listdir(settings.UPLOAD_FOLDER))
+    leaked = [f for f in (after_files - before_files) if "oversized_test_scan.csv" in f]
+    assert leaked == []
+

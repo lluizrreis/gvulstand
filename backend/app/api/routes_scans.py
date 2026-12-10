@@ -8,7 +8,7 @@ from app.database import get_db
 from app.config import settings
 from app import models, schemas
 from app.auth import get_current_user, require_admin, require_analyst_or_admin, check_user_group_access, get_user_allowed_group_ids
-from app.services.parser_nessus import parse_nessus_csv
+from app.services.parser_nessus import parse_nessus_csv, parse_nessus_csv_file
 
 router = APIRouter(prefix="/scans", tags=["Importação & Gestão de Scans"])
 
@@ -67,25 +67,45 @@ async def upload_nessus_scan(
     if not group:
         raise HTTPException(status_code=404, detail="Grupo de ativos informado não existe.")
 
-    if not file.filename.lower().endswith((".csv", ".txt")):
+    raw_filename = os.path.basename(file.filename or "scan.csv")
+    if not raw_filename.lower().endswith((".csv", ".txt")):
         raise HTTPException(status_code=400, detail="Apenas arquivos CSV são suportados.")
 
-    # Read content
-    try:
-        content_bytes = await file.read()
-        file_size = len(content_bytes)
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Erro ao ler arquivo: {str(e)}")
-
-    # Save uploaded file to disk
+    # Save uploaded file to disk via streaming chunks (1 MB) to support 300MB+ files without RAM spikes
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-    safe_filename = f"{timestamp}_{file.filename}"
+    safe_filename = f"{timestamp}_{raw_filename}"
     file_path = os.path.join(settings.UPLOAD_FOLDER, safe_filename)
+    max_bytes = int(settings.MAX_UPLOAD_SIZE_MB) * 1024 * 1024
+    chunk_size = 1024 * 1024  # 1 MB
+    file_size = 0
+
     try:
         with open(file_path, "wb") as f:
-            f.write(content_bytes)
+            while True:
+                chunk = await file.read(chunk_size)
+                if not chunk:
+                    break
+                file_size += len(chunk)
+                if file_size > max_bytes:
+                    f.close()
+                    if os.path.exists(file_path):
+                        os.remove(file_path)
+                    raise HTTPException(
+                        status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                        detail=f"O arquivo excede o tamanho máximo permitido de {settings.MAX_UPLOAD_SIZE_MB} MB."
+                    )
+                f.write(chunk)
+    except HTTPException:
+        raise
     except Exception as e:
+        if os.path.exists(file_path):
+            try:
+                os.remove(file_path)
+            except OSError:
+                pass
         raise HTTPException(status_code=500, detail=f"Erro ao salvar arquivo no disco: {str(e)}")
+    finally:
+        await file.close()
 
     # Parse scan_date if provided
     parsed_scan_date = datetime.now(timezone.utc)
@@ -113,7 +133,7 @@ async def upload_nessus_scan(
         job = enqueue_csv_job(
             db=db,
             asset_group_id=asset_group_id,
-            filename=file.filename,
+            filename=raw_filename,
             file_path=file_path,
             file_size_bytes=file_size,
             current_user=current_user,
@@ -133,24 +153,9 @@ async def upload_nessus_scan(
             }
         )
 
-    # Modo Síncrono (compatibilidade com testes e scripts externos):
+    # Modo Síncrono (compatibilidade com testes e scripts externos) — leitura via streaming em disco:
     try:
-        try:
-            content_str = content_bytes.decode("utf-8")
-        except UnicodeDecodeError:
-            try:
-                content_str = content_bytes.decode("utf-8-sig")
-            except UnicodeDecodeError:
-                try:
-                    content_str = content_bytes.decode("latin-1")
-                except UnicodeDecodeError:
-                    content_str = content_bytes.decode("cp1252", errors="replace")
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Erro ao decodificar arquivo: {str(e)}")
-
-    # Parse Nessus CSV
-    try:
-        parsed_data = parse_nessus_csv(content_str)
+        parsed_data = parse_nessus_csv_file(file_path)
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"Erro no processamento do arquivo Nessus: {str(e)}")
 

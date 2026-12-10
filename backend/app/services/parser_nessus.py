@@ -1,9 +1,11 @@
+import codecs
 import csv
 import io
+import os
 import re
 import sys
 from datetime import datetime
-from typing import Dict, Any, List, Tuple, Optional
+from typing import Dict, Any, List, Tuple, Optional, Iterator, Callable
 
 # Increase CSV field size limit to handle enterprise scans with large outputs (e.g. 100MB)
 try:
@@ -279,82 +281,151 @@ def detect_delimiter(first_line: str) -> str:
         return "|"
     return ";"
 
+def detect_file_encoding(file_path: str, chunk_size: int = 4 * 1024 * 1024) -> str:
+    """
+    Detects file encoding in streaming chunks without loading large CSVs (300MB+) into RAM.
+    Validates UTF-8 (with optional BOM) first, falling back to cp1252 / latin-1.
+    """
+    for candidate in ("utf-8-sig", "cp1252"):
+        decoder = codecs.getincrementaldecoder(candidate)(errors="strict")
+        valid = True
+        with open(file_path, "rb") as bf:
+            while True:
+                chunk = bf.read(chunk_size)
+                if not chunk:
+                    try:
+                        decoder.decode(b"", final=True)
+                    except UnicodeDecodeError:
+                        valid = False
+                    break
+                try:
+                    decoder.decode(chunk, final=False)
+                except UnicodeDecodeError:
+                    valid = False
+                    break
+        if valid:
+            return candidate
+    return "latin-1"
+
+
+def _parse_single_stitched_record(
+    stitched_line: str,
+    delimiter: str,
+    fieldnames: List[str],
+    header_len: int
+) -> Optional[Dict[str, str]]:
+    try:
+        row = next(csv.reader([stitched_line], delimiter=delimiter), None)
+    except csv.Error:
+        # Fallback if malformed unescaped quotes exist inside stitched line
+        row = [col.strip().strip('"') for col in stitched_line.split(delimiter)]
+    if not row or not any(row):
+        return None
+    if len(row) < header_len:
+        row = row + [""] * (header_len - len(row))
+    elif len(row) > header_len:
+        row = row[:header_len]
+    return dict(zip(fieldnames, row))
+
+
+def iter_stitched_csv_rows(
+    line_iter: Iterator[str],
+    delimiter_override: Optional[str] = None
+) -> Tuple[List[str], Iterator[Dict[str, str]]]:
+    """
+    Streams CSV rows lazily with O(1) memory per row while reconstructing Nessus CSV rows
+    where raw unquoted or quoted newlines occur inside fields like Plugin Output or Description.
+    """
+    header_line: Optional[str] = None
+    for raw_line in line_iter:
+        cleaned = raw_line.replace("\x00", "").rstrip("\r\n")
+        if header_line is None:
+            cleaned = cleaned.lstrip("\ufeff")
+        if cleaned.strip():
+            header_line = cleaned
+            break
+
+    if not header_line:
+        return [], iter(())
+
+    delimiter = delimiter_override or detect_delimiter(header_line)
+    header_row = next(csv.reader([header_line], delimiter=delimiter), None)
+    if not header_row:
+        return [], iter(())
+
+    fieldnames = [h.strip() for h in header_row]
+    header_len = len(fieldnames)
+    first_col_norm = normalize_header(fieldnames[0]) if fieldnames else ""
+    first_col_is_plugin_id = first_col_norm in HEADER_MAP["plugin_id"]
+    record_start_pattern = re.compile(r'^\s*"?\d+"?\s*' + re.escape(delimiter))
+
+    def _row_generator() -> Iterator[Dict[str, str]]:
+        current_parts: List[str] = []
+        quote_count = 0
+        current_len = 0
+
+        for raw_line in line_iter:
+            line = raw_line.replace("\x00", "").rstrip("\r\n")
+            if not line.strip():
+                continue
+
+            if not current_parts:
+                current_parts = [line]
+                quote_count = line.count('"')
+                current_len = len(line)
+                continue
+
+            quotes_balanced = (quote_count % 2 == 0) or (current_len > 512_000)
+            if first_col_is_plugin_id:
+                is_new_record = quotes_balanced and bool(record_start_pattern.match(line))
+            else:
+                is_new_record = quotes_balanced
+
+            if is_new_record:
+                parsed_row = _parse_single_stitched_record(
+                    " ".join(current_parts), delimiter, fieldnames, header_len
+                )
+                if parsed_row is not None:
+                    yield parsed_row
+                current_parts = [line]
+                quote_count = line.count('"')
+                current_len = len(line)
+            else:
+                stripped = line.strip()
+                current_parts.append(stripped)
+                quote_count += stripped.count('"')
+                current_len += len(stripped)
+
+        if current_parts:
+            parsed_row = _parse_single_stitched_record(
+                " ".join(current_parts), delimiter, fieldnames, header_len
+            )
+            if parsed_row is not None:
+                yield parsed_row
+
+    return fieldnames, _row_generator()
+
+
 def stitch_and_read_csv(clean_content: str, delimiter: str):
     """
     Reconstructs Nessus CSV rows where raw unquoted newlines occur inside
     fields like Plugin Output or Synopsis, and parses safely.
     """
-    raw_lines = clean_content.splitlines()
-    if not raw_lines:
-        return [], []
+    stream = io.StringIO(clean_content, newline=None)
+    fieldnames, row_iter = iter_stitched_csv_rows(stream, delimiter_override=delimiter)
+    return fieldnames, list(row_iter)
 
-    header_line = raw_lines[0]
-    
-    # Check header
-    header_reader = csv.reader([header_line], delimiter=delimiter)
-    header_row = next(header_reader, None)
-    if not header_row:
-        return [], []
-    
-    fieldnames = [h.strip() for h in header_row]
-    header_len = len(fieldnames)
 
-    # Regex: every valid Nessus data row begins with a numeric plugin ID
-    record_start_pattern = re.compile(r'^\s*"?\d+"?\s*' + re.escape(delimiter))
-
-    stitched_lines = [header_line]
-    for line in raw_lines[1:]:
-        if not line.strip():
-            continue
-        if record_start_pattern.match(line):
-            stitched_lines.append(line)
-        else:
-            # Continuation of previous unquoted multiline field
-            if len(stitched_lines) > 1:
-                stitched_lines[-1] += " " + line.strip()
-            else:
-                stitched_lines.append(line)
-
-    reconstructed_content = "\n".join(stitched_lines)
-    stream = io.StringIO(reconstructed_content, newline="")
-    reader = csv.reader(stream, delimiter=delimiter)
-    
-    # Skip header
-    next(reader, None)
-
-    rows = []
-    for row in reader:
-        if not row or not any(row):
-            continue
-        if len(row) < header_len:
-            row = row + [""] * (header_len - len(row))
-        elif len(row) > header_len:
-            row = row[:header_len]
-        rows.append(dict(zip(fieldnames, row)))
-
-    return fieldnames, rows
-
-def parse_nessus_csv(content: str) -> Dict[str, Any]:
-    """
-    Parses Nessus / Tenable CSV content of any size (including large 40MB+ exports),
-    semicolon/comma delimiters, and multi-line unquoted fields without crashing.
-    """
-    if not content or not content.strip():
-        raise ValueError("O arquivo CSV está vazio.")
-
-    # 1. Strip null bytes and BOM
-    clean_content = content.replace("\x00", "").lstrip("\ufeff")
-    
-    first_line = clean_content.splitlines()[0] if clean_content.splitlines() else clean_content
-    delimiter = detect_delimiter(first_line)
-
-    fieldnames, rows = stitch_and_read_csv(clean_content, delimiter)
-    
+def _parse_nessus_stream(
+    fieldnames: List[str],
+    rows: Iterator[Dict[str, str]],
+    progress_callback: Optional[Callable[[int], None]] = None
+) -> Dict[str, Any]:
     if not fieldnames:
         raise ValueError("O arquivo CSV não possui cabeçalhos válidos.")
 
     header_map = map_headers(fieldnames)
-    
+
     if ("host" not in header_map and "ip_address" not in header_map) and \
        ("name" not in header_map and "plugin_id" not in header_map):
         raise ValueError("Formato CSV incompatível. Certifique-se que as colunas 'Plugin ID', 'Name' e 'Host' ou 'IP Address' estão presentes.")
@@ -374,6 +445,8 @@ def parse_nessus_csv(content: str) -> Dict[str, Any]:
 
     for row in rows:
         stats["total_rows"] += 1
+        if progress_callback and stats["total_rows"] % 25000 == 0:
+            progress_callback(stats["total_rows"])
         
         # 1. Resolve Host IP & Hostname
         ip_col = header_map.get("ip_address")
@@ -653,3 +726,38 @@ def parse_nessus_csv(content: str) -> Dict[str, Any]:
         "findings": findings_list,
         "stats": stats
     }
+
+
+def parse_nessus_csv(content: str) -> Dict[str, Any]:
+    """
+    Parses Nessus / Tenable CSV string content of any size,
+    semicolon/comma delimiters, and multi-line unquoted/quoted fields without crashing.
+    """
+    if not content or not content.strip():
+        raise ValueError("O arquivo CSV está vazio.")
+
+    stream = io.StringIO(content, newline=None)
+    fieldnames, row_iter = iter_stitched_csv_rows(stream)
+    return _parse_nessus_stream(fieldnames, row_iter)
+
+
+def parse_nessus_csv_file(
+    file_path: str,
+    progress_callback: Optional[Callable[[int], None]] = None
+) -> Dict[str, Any]:
+    """
+    Parses a Nessus / Tenable CSV directly from disk in streaming mode (300MB–2GB+ safe),
+    preventing high RAM consumption while supporting UTF-8, UTF-8-BOM, CP1252 and Latin-1.
+    """
+    if not file_path or not os.path.isfile(file_path):
+        raise FileNotFoundError(f"Arquivo CSV não encontrado: {file_path}")
+
+    if os.path.getsize(file_path) == 0:
+        raise ValueError("O arquivo CSV está vazio.")
+
+    encoding = detect_file_encoding(file_path)
+    with open(file_path, "r", encoding=encoding, errors="replace", newline=None) as f:
+        fieldnames, row_iter = iter_stitched_csv_rows(f)
+        if not fieldnames:
+            raise ValueError("O arquivo CSV está vazio.")
+        return _parse_nessus_stream(fieldnames, row_iter, progress_callback=progress_callback)

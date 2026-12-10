@@ -15,7 +15,7 @@ from sqlalchemy import text
 from app import models
 from app.database import SessionLocal
 from app.config import settings
-from app.services.parser_nessus import parse_nessus_csv
+from app.services.parser_nessus import parse_nessus_csv, parse_nessus_csv_file
 
 logger = logging.getLogger("job_queue.processor")
 
@@ -61,34 +61,21 @@ def execute_csv_import_job(db: Session, job: models.ImportJob) -> None:
     if not job.file_path or not os.path.isfile(job.file_path):
         raise FileNotFoundError(f"Arquivo de scan não encontrado no caminho: {job.file_path}")
 
-    # 1. Leitura e Decodificação
-    job.progress_percent = 10
-    job.progress_message = "Lendo e decodificando arquivo CSV..."
-    db.commit()
-
-    with open(job.file_path, "rb") as f:
-        content_bytes = f.read()
-
-    file_size = len(content_bytes)
+    # 1. Leitura e Parsing em Streaming (suporte seguro a CSVs de 300MB–2GB+)
+    file_size = os.path.getsize(job.file_path)
     job.file_size_bytes = file_size
-
-    try:
-        content_str = content_bytes.decode("utf-8")
-    except UnicodeDecodeError:
-        try:
-            content_str = content_bytes.decode("utf-8-sig")
-        except UnicodeDecodeError:
-            try:
-                content_str = content_bytes.decode("latin-1")
-            except UnicodeDecodeError:
-                content_str = content_bytes.decode("cp1252", errors="replace")
-
-    # 2. Parsing do CSV Nessus
-    job.progress_percent = 25
-    job.progress_message = "Estruturando e validando colunas do Nessus CSV..."
+    job.progress_percent = 15
+    job.progress_message = "Analisando codificação e iniciando leitura em streaming do CSV..."
     db.commit()
 
-    parsed_data = parse_nessus_csv(content_str)
+    def _on_parse_progress(rows_read: int) -> None:
+        # Atualiza progresso suavemente entre 18% e 38% durante arquivos grandes
+        pct = min(38, 18 + (rows_read // 25000) * 2)
+        job.progress_percent = pct
+        job.progress_message = f"Processando linhas do CSV ({rows_read:,} linhas lidas)...".replace(",", ".")
+        db.commit()
+
+    parsed_data = parse_nessus_csv_file(job.file_path, progress_callback=_on_parse_progress)
     hosts_data = parsed_data.get("hosts", {})
     findings_data = parsed_data.get("findings", [])
     stats = parsed_data.get("stats", {})
@@ -153,55 +140,55 @@ def execute_csv_import_job(db: Session, job: models.ImportJob) -> None:
         db.flush()
         ip_to_host_id[ip] = host.id
 
-    # 6. Criação e Inserção em Lotes das Vulnerabilidades
+    # 6. Criação e Inserção em Lotes das Vulnerabilidades (sem duplicar toda a lista em RAM)
     job.progress_percent = 70
     job.progress_message = f"Inserindo {total_findings} vulnerabilidades no banco de dados..."
     db.commit()
 
-    vuln_objects = []
-    for f in findings_data:
-        host_id = ip_to_host_id.get(f.get("host_ip"))
-        if not host_id:
-            continue
-        vuln = models.Vulnerability(
-            scan_id=scan.id,
-            host_id=host_id,
-            asset_group_id=job.asset_group_id,
-            plugin_id=str(f.get("plugin_id") or "0"),
-            plugin_name=f.get("plugin_name") or "Vulnerabilidade sem título",
-            cve=f.get("cve"),
-            cvss_v3=f.get("cvss_v3"),
-            cvss_v2=f.get("cvss_v2"),
-            severity=f.get("severity") or "Medium",
-            port=f.get("port") or 0,
-            protocol=f.get("protocol") or "tcp",
-            synopsis=f.get("synopsis"),
-            description=f.get("description"),
-            solution=f.get("solution"),
-            see_also=f.get("see_also"),
-            plugin_output=f.get("plugin_output"),
-            exploit_available=f.get("exploit_available", False),
-            exploit_frameworks=f.get("exploit_frameworks"),
-            exploited_by_malware=f.get("exploited_by_malware", False),
-            vpr=f.get("vpr"),
-            patch_available=f.get("patch_available", False),
-            plugin_type=f.get("plugin_type", "remote"),
-            treatment_status=f.get("treatment_status", "Open"),
-            first_found=f.get("first_found"),
-            last_found=f.get("last_found")
-        )
-        vuln_objects.append(vuln)
-
-    # Inserção em lotes de 500
-    chunk_size = 500
-    total_chunks = max(1, (len(vuln_objects) + chunk_size - 1) // chunk_size)
-    for idx, i in enumerate(range(0, len(vuln_objects), chunk_size)):
-        chunk = vuln_objects[i:i + chunk_size]
-        db.bulk_save_objects(chunk)
+    chunk_size = 1000
+    total_chunks = max(1, (len(findings_data) + chunk_size - 1) // chunk_size)
+    for idx, i in enumerate(range(0, len(findings_data), chunk_size)):
+        raw_slice = findings_data[i:i + chunk_size]
+        chunk_objects = []
+        for f in raw_slice:
+            host_id = ip_to_host_id.get(f.get("host_ip"))
+            if not host_id:
+                continue
+            chunk_objects.append(models.Vulnerability(
+                scan_id=scan.id,
+                host_id=host_id,
+                asset_group_id=job.asset_group_id,
+                plugin_id=str(f.get("plugin_id") or "0"),
+                plugin_name=f.get("plugin_name") or "Vulnerabilidade sem título",
+                cve=f.get("cve"),
+                cvss_v3=f.get("cvss_v3"),
+                cvss_v2=f.get("cvss_v2"),
+                severity=f.get("severity") or "Medium",
+                port=f.get("port") or 0,
+                protocol=f.get("protocol") or "tcp",
+                synopsis=f.get("synopsis"),
+                description=f.get("description"),
+                solution=f.get("solution"),
+                see_also=f.get("see_also"),
+                plugin_output=f.get("plugin_output"),
+                exploit_available=f.get("exploit_available", False),
+                exploit_frameworks=f.get("exploit_frameworks"),
+                exploited_by_malware=f.get("exploited_by_malware", False),
+                vpr=f.get("vpr"),
+                patch_available=f.get("patch_available", False),
+                plugin_type=f.get("plugin_type", "remote"),
+                treatment_status=f.get("treatment_status", "Open"),
+                first_found=f.get("first_found"),
+                last_found=f.get("last_found")
+            ))
+        if chunk_objects:
+            db.bulk_save_objects(chunk_objects)
         # Atualiza progresso proporcional de 70% a 88%
         pct = 70 + int((idx + 1) / total_chunks * 18)
         job.progress_percent = min(88, pct)
         db.commit()
+
+    findings_data.clear()
 
     db.commit()
     db.refresh(scan)

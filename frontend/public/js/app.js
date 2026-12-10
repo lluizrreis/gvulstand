@@ -207,6 +207,10 @@ const App = {
       this.showLogin();
     });
 
+    window.addEventListener('popstate', (event) => {
+      this.handlePopState(event);
+    });
+
     const loginForm = document.getElementById('login-form');
     if (loginForm) {
       loginForm.addEventListener('submit', (e) => this.handleLogin(e));
@@ -459,7 +463,13 @@ const App = {
 
     this.fetchInitialParameters();
     this.loadAssetGroups();
-    this.navigate('dashboard');
+
+    let initialTab = this.getTabFromHash() || 'dashboard';
+    if (!this.canAccessTab(initialTab, true)) {
+      initialTab = 'dashboard';
+    }
+    history.replaceState({ tela: initialTab }, '', `#${initialTab}`);
+    this.navigate(initialTab, false);
     this.refreshIcons();
   },
 
@@ -584,26 +594,141 @@ const App = {
     const passwordInput = document.getElementById('login-password');
     if (usernameInput) usernameInput.value = '';
     if (passwordInput) passwordInput.value = '';
+    history.replaceState(null, '', window.location.pathname + window.location.search);
+    document.title = 'GvulStand - Sistema de Gestão de Vulnerabilidades';
     this.showLogin();
   },
 
-  switchTab(tabName) {
-    return this.navigate(tabName);
+  validTabs: [
+    'dashboard',
+    'inventory',
+    'vulnerabilities',
+    'actionPlans',
+    'comparative',
+    'top100',
+    'top20hosts',
+    'reports',
+    'scans',
+    'diagnostics',
+    'assetGroups',
+    'users',
+    'ldapConfig',
+    'parameters',
+    'scannerIntegrations'
+  ],
+
+  isValidTab(tabName) {
+    return Boolean(
+      tabName &&
+      this.validTabs.includes(tabName) &&
+      document.getElementById(`tab-${tabName}`)
+    );
   },
 
-  navigate(tabName) {
+  getTabFromHash() {
+    const rawHash = (window.location.hash || '').replace(/^#/, '').trim();
+    return this.isValidTab(rawHash) ? rawHash : null;
+  },
+
+  canAccessTab(tabName, silent = false) {
     const role = (this.state.user?.role || 'analyst').toLowerCase();
     const isAdmin = role === 'admin';
     const isAnalyst = role === 'analyst';
 
-    // RBAC Route Guard
     if ((tabName === 'users' || tabName === 'ldapConfig' || tabName === 'assetGroups' || tabName === 'parameters' || tabName === 'scannerIntegrations') && !isAdmin) {
-      alert('Acesso negado: esta funcionalidade de Administração é restrita ao Administrador Geral.');
-      return;
+      if (!silent) {
+        alert('Acesso negado: esta funcionalidade de Administração é restrita ao Administrador Geral.');
+      }
+      return false;
     }
     if (tabName === 'scans' && !isAdmin && !isAnalyst) {
-      alert('Acesso negado: o perfil Auditor ISO possui acesso somente leitura e consulta às telas analíticas.');
-      return;
+      if (!silent) {
+        alert('Acesso negado: o perfil Auditor ISO possui acesso somente leitura e consulta às telas analíticas.');
+      }
+      return false;
+    }
+    return true;
+  },
+
+  closeAllModalsAndOverlays(fromHistory = false) {
+    // Modais globais fixos (overlays)
+    this.closeChangePasswordModal();
+    this.closePostureModal();
+
+    // Modais/sub-views inline por módulo + restauração das listagens principais
+    document.getElementById('user-modal')?.classList.add('hidden');
+    document.getElementById('users-list-view')?.classList.remove('hidden');
+
+    document.getElementById('host-detail-modal')?.classList.add('hidden');
+    document.getElementById('inventory-list-view')?.classList.remove('hidden');
+
+    document.getElementById('vuln-detail-modal')?.classList.add('hidden');
+    document.getElementById('bulk-treatment-modal')?.classList.add('hidden');
+    document.getElementById('vuln-list-view')?.classList.remove('hidden');
+
+    document.getElementById('plugin-solution-modal')?.classList.add('hidden');
+    document.getElementById('top100-list-view')?.classList.remove('hidden');
+
+    document.getElementById('asset-group-modal')?.classList.add('hidden');
+    document.getElementById('asset-groups-list-view')?.classList.remove('hidden');
+
+    document.getElementById('scanner-integration-modal')?.classList.add('hidden');
+    document.getElementById('modal-jobs-history')?.classList.add('hidden');
+    document.getElementById('scanner-integrations-list-view')?.classList.remove('hidden');
+
+    document.getElementById('action-plan-modal')?.classList.add('hidden');
+    document.getElementById('action-plan-detail-modal')?.classList.add('hidden');
+    document.getElementById('action-task-modal')?.classList.add('hidden');
+    document.getElementById('action-plans-main-view')?.classList.remove('hidden');
+
+    document.getElementById('modal-preview-ignored')?.classList.add('hidden');
+
+    // Dropdowns flutuantes
+    document.getElementById('vuln-sev-dropdown')?.classList.add('hidden');
+    document.getElementById('vuln-os-dropdown')?.classList.add('hidden');
+    document.getElementById('plan-wizard-host-os-dropdown')?.classList.add('hidden');
+    this.closePlanOwnerDropdown();
+
+    if (fromHistory) {
+      this.state.vulnReturnTab = null;
+      this.state.vulnReturnHostId = null;
+      this.state.hostReturnTab = null;
+    }
+  },
+
+  handlePopState(event) {
+    if (!this.state.user) return;
+
+    const stateTab = event?.state?.tela;
+    const candidateTab = (stateTab && this.isValidTab(stateTab))
+      ? stateTab
+      : (this.getTabFromHash() || 'dashboard');
+
+    const resolvedTab = this.canAccessTab(candidateTab, true) ? candidateTab : 'dashboard';
+
+    if (!event?.state || event.state.tela !== resolvedTab || window.location.hash !== `#${resolvedTab}`) {
+      history.replaceState({ tela: resolvedTab }, '', `#${resolvedTab}`);
+    }
+
+    this.navigate(resolvedTab, false);
+  },
+
+  switchTab(tabName, adicionarAoHistorico = true) {
+    return this.navigate(tabName, adicionarAoHistorico);
+  },
+
+  navigate(tabName, adicionarAoHistorico = true) {
+    if (!this.isValidTab(tabName)) {
+      tabName = 'dashboard';
+    }
+
+    // RBAC Route Guard
+    if (!this.canAccessTab(tabName, !adicionarAoHistorico)) {
+      if (!adicionarAoHistorico) {
+        tabName = 'dashboard';
+      } else {
+        return;
+      }
     }
 
     if (tabName !== 'parameters' && this.state.clockInterval) {
@@ -613,13 +738,19 @@ const App = {
 
     this.state.currentTab = tabName;
 
+    let activeTitle = '';
     document.querySelectorAll('.nav-link').forEach(link => {
       if (link.getAttribute('data-tab') === tabName) {
         link.classList.add('active');
+        activeTitle = link.querySelector('.sidebar-title')?.textContent?.trim() || '';
       } else {
         link.classList.remove('active');
       }
     });
+
+    document.title = activeTitle
+      ? `${activeTitle} | GvulStand - Sistema de Gestão de Vulnerabilidades`
+      : 'GvulStand - Sistema de Gestão de Vulnerabilidades';
 
     document.querySelectorAll('.tab-content').forEach(section => {
       section.classList.add('hidden');
@@ -630,32 +761,15 @@ const App = {
       target.classList.remove('hidden');
     }
 
-    if (tabName === 'users') {
-      document.getElementById('user-modal')?.classList.add('hidden');
-      document.getElementById('users-list-view')?.classList.remove('hidden');
-    } else if (tabName === 'inventory') {
-      document.getElementById('host-detail-modal')?.classList.add('hidden');
-      document.getElementById('inventory-list-view')?.classList.remove('hidden');
-    } else if (tabName === 'vulnerabilities') {
-      document.getElementById('vuln-detail-modal')?.classList.add('hidden');
-      document.getElementById('bulk-treatment-modal')?.classList.add('hidden');
-      document.getElementById('vuln-list-view')?.classList.remove('hidden');
-    } else if (tabName === 'top100') {
-      document.getElementById('plugin-solution-modal')?.classList.add('hidden');
-      document.getElementById('top100-list-view')?.classList.remove('hidden');
-    } else if (tabName === 'assetGroups') {
-      document.getElementById('asset-group-modal')?.classList.add('hidden');
-      document.getElementById('asset-groups-list-view')?.classList.remove('hidden');
-    } else if (tabName === 'scannerIntegrations') {
-      document.getElementById('scanner-integration-modal')?.classList.add('hidden');
-      document.getElementById('modal-jobs-history')?.classList.add('hidden');
-      document.getElementById('scanner-integrations-list-view')?.classList.remove('hidden');
-    } else if (tabName === 'actionPlans') {
-      document.getElementById('action-plan-modal')?.classList.add('hidden');
-      document.getElementById('action-plan-detail-modal')?.classList.add('hidden');
-      document.getElementById('action-plans-main-view')?.classList.remove('hidden');
-    } else if (tabName === 'parameters') {
-      document.getElementById('modal-preview-ignored')?.classList.add('hidden');
+    this.closeAllModalsAndOverlays(!adicionarAoHistorico);
+
+    if (adicionarAoHistorico) {
+      const targetHash = `#${tabName}`;
+      if (window.location.hash !== targetHash) {
+        history.pushState({ tela: tabName }, '', targetHash);
+      } else {
+        history.replaceState({ tela: tabName }, '', targetHash);
+      }
     }
 
     this.loadCurrentTabData();
@@ -3568,10 +3682,20 @@ const App = {
       return;
     }
 
+    const selectedFile = fileInput.files[0];
+    const maxClientBytes = 2048 * 1024 * 1024; // 2 GB
+    if (selectedFile.size > maxClientBytes) {
+      if (statusMsg) {
+        statusMsg.className = 'mt-4 p-3 rounded-lg text-xs font-semibold bg-rose-500/15 text-rose-700 dark:text-rose-300 border border-rose-500/40 block';
+        statusMsg.textContent = 'Erro na importação: O arquivo selecionado excede o limite máximo permitido de 2 GB.';
+      }
+      return;
+    }
+
     const formData = new FormData();
-    formData.append('file', fileInput.files[0]);
+    formData.append('file', selectedFile);
     formData.append('asset_group_id', groupSelect.value);
-    formData.append('scan_name', nameInput.value || fileInput.files[0].name);
+    formData.append('scan_name', nameInput.value || selectedFile.name);
     formData.append('scan_type', 'baseline');
     formData.append('async_mode', 'true');
     if (dateInput && dateInput.value) {
@@ -3581,19 +3705,34 @@ const App = {
       formData.append('notes', notesInput.value);
     }
 
-    const fileName = fileInput.files[0].name;
+    const fileName = selectedFile.name;
+    const formatMB = (bytes) => (bytes / (1024 * 1024)).toFixed(1).replace('.', ',');
 
     try {
       if (submitBtn) {
         submitBtn.disabled = true;
-        submitBtn.innerHTML = '<i data-lucide="loader-2" class="w-4 h-4 animate-spin"></i><span>Enviando para a Fila...</span>';
+        submitBtn.innerHTML = '<i data-lucide="loader-2" class="w-4 h-4 animate-spin"></i><span id="btn-upload-scan-label">Enviando (0%)...</span>';
+      }
+      if (statusMsg) {
+        statusMsg.className = 'mt-4 p-3 rounded-lg text-xs font-semibold bg-teal-500/10 text-teal-800 dark:text-teal-300 border border-teal-500/30 block';
+        statusMsg.textContent = `Enviando arquivo ${fileName} (${formatMB(selectedFile.size)} MB)...`;
       }
       this.refreshIcons();
 
-      const res = await API.uploadScan(formData);
+      const res = await API.uploadScan(formData, (pct, loaded, total) => {
+        const btnLabel = document.getElementById('btn-upload-scan-label');
+        if (btnLabel) {
+          btnLabel.textContent = pct < 100 ? `Enviando (${pct}%)...` : 'Enfileirando Scan...';
+        }
+        if (statusMsg) {
+          statusMsg.textContent = pct < 100
+            ? `Enviando arquivo ${fileName}: ${pct}% (${formatMB(loaded)} / ${formatMB(total)} MB)...`
+            : `Upload concluído (${formatMB(total)} MB). Adicionando à fila de processamento...`;
+        }
+      });
 
       if (statusMsg) {
-        statusMsg.className = 'mt-4 p-3 rounded-lg text-xs font-semibold bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 block';
+        statusMsg.className = 'mt-4 p-3 rounded-lg text-xs font-semibold bg-emerald-500/15 text-emerald-800 dark:text-emerald-300 border border-emerald-500/40 block';
         statusMsg.textContent = 'Scan enviado para a fila de processamento!';
       }
 
@@ -3616,7 +3755,7 @@ const App = {
       }
     } catch (err) {
       if (statusMsg) {
-        statusMsg.className = 'mt-4 p-3 rounded-lg text-xs font-semibold bg-rose-500/20 text-rose-300 border border-rose-500/40 block';
+        statusMsg.className = 'mt-4 p-3 rounded-lg text-xs font-semibold bg-rose-500/15 text-rose-700 dark:text-rose-300 border border-rose-500/40 block';
         statusMsg.textContent = `Erro na importação: ${err.message}`;
       }
     } finally {
@@ -4596,6 +4735,9 @@ const App = {
         else link.classList.remove('active');
       });
       this.state.currentTab = 'vulnerabilities';
+      if (window.location.hash !== '#vulnerabilities') {
+        history.pushState({ tela: 'vulnerabilities' }, '', '#vulnerabilities');
+      }
     }
 
     document.getElementById('vuln-list-view')?.classList.add('hidden');
@@ -5258,6 +5400,9 @@ const App = {
         else link.classList.remove('active');
       });
       this.state.currentTab = 'inventory';
+      if (window.location.hash !== '#inventory') {
+        history.pushState({ tela: 'inventory' }, '', '#inventory');
+      }
     }
 
     document.getElementById('inventory-list-view')?.classList.add('hidden');

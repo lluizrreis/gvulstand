@@ -31,6 +31,7 @@ class Settings(BaseSettings):
     
     # Storage
     UPLOAD_FOLDER: str = str(UPLOADS_DIR)
+    MAX_UPLOAD_SIZE_MB: int = int(os.getenv("MAX_UPLOAD_SIZE_MB", "2048"))
     
     # ISO 27000 / 9000 Defaults
     DEFAULT_SLA_CRITICAL_DAYS: int = 7

@@ -203,7 +203,7 @@ docker exec -it gvulstand_app pytest -q /app/backend/tests
 - **Nunca** leia, exiba ou copie conteúdo de `data/uploads/` ou dumps `.sql` para fora do ambiente — contêm dados reais de vulnerabilidades corporativas.
 - Não execute operações destrutivas no banco (`DROP`, `TRUNCATE`, `DELETE` sem `WHERE`, `docker volume rm gvulstand_postgres_data`) sem consentimento explícito do usuário.
 - Não altere credenciais padrão, CORS ou `SECRET_KEY` sem solicitação.
-- Valide uploads (extensão/tamanho; Nginx limita a 200 MB).
+- Valide uploads (extensão/tamanho; Nginx e `MAX_UPLOAD_SIZE_MB` limitam a 2048 MB / 2 GB).
 
 ---
 

@@ -73,6 +73,16 @@ const API = {
         let msg = data.detail || data.message || `Erro na requisição (Status ${res.status})`;
         if (Array.isArray(msg)) {
           msg = msg.map(item => (typeof item === 'object' && item.msg ? `${(item.loc || []).slice(1).join('.')}: ${item.msg}` : String(item))).join('; ');
+        } else if (typeof msg === 'string' && /<\s*!?doctype|<\s*html/i.test(msg)) {
+          if (res.status === 413) {
+            msg = 'O arquivo excede o tamanho máximo permitido pelo servidor (limite de 2 GB).';
+          } else if (res.status === 504) {
+            msg = 'Tempo limite excedido ao enviar os dados para o servidor (HTTP 504).';
+          } else if (res.status === 502 || res.status === 503) {
+            msg = `Serviço temporariamente indisponível no proxy reverso (HTTP ${res.status}).`;
+          } else {
+            msg = `Erro na comunicação com o servidor (HTTP ${res.status}).`;
+          }
         }
         throw new Error(msg);
       }
@@ -203,10 +213,81 @@ const API = {
     return this.request(`/scans${qs}`);
   },
 
-  async uploadScan(formData) {
-    return this.request('/scans/upload', {
-      method: 'POST',
-      body: formData
+  async uploadScan(formData, onProgress = null) {
+    if (typeof onProgress !== 'function' || typeof XMLHttpRequest === 'undefined') {
+      return this.request('/scans/upload', {
+        method: 'POST',
+        body: formData
+      });
+    }
+
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', `${API_BASE}/scans/upload`, true);
+
+      const token = this.getToken();
+      if (token) {
+        xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+      }
+
+      xhr.upload.onprogress = (event) => {
+        if (event.lengthComputable) {
+          const pct = Math.round((event.loaded / event.total) * 100);
+          onProgress(pct, event.loaded, event.total);
+        }
+      };
+
+      xhr.onload = () => {
+        if (xhr.status === 401) {
+          this.clearSession();
+          window.dispatchEvent(new CustomEvent('auth-required'));
+          reject(new Error('Sessão expirada. Faça login novamente.'));
+          return;
+        }
+
+        let data = {};
+        const contentType = xhr.getResponseHeader('content-type') || '';
+        if (contentType.includes('application/json')) {
+          try {
+            data = JSON.parse(xhr.responseText || '{}');
+          } catch {
+            data = { detail: xhr.responseText };
+          }
+        } else {
+          data = { detail: xhr.responseText || `Erro HTTP ${xhr.status}` };
+        }
+
+        if (xhr.status >= 200 && xhr.status < 300) {
+          resolve(data);
+          return;
+        }
+
+        let msg = data.detail || data.message || `Erro na requisição (Status ${xhr.status})`;
+        if (Array.isArray(msg)) {
+          msg = msg.map(item => (typeof item === 'object' && item.msg ? `${(item.loc || []).slice(1).join('.')}: ${item.msg}` : String(item))).join('; ');
+        } else if (typeof msg === 'string' && /<\s*!?doctype|<\s*html/i.test(msg)) {
+          if (xhr.status === 413) {
+            msg = 'O arquivo excede o tamanho máximo permitido pelo servidor (limite de 2 GB).';
+          } else if (xhr.status === 504) {
+            msg = 'Tempo limite excedido ao enviar o arquivo para o servidor (HTTP 504).';
+          } else if (xhr.status === 502 || xhr.status === 503) {
+            msg = `Serviço temporariamente indisponível no proxy reverso (HTTP ${xhr.status}).`;
+          } else {
+            msg = `Erro na comunicação com o servidor (HTTP ${xhr.status}).`;
+          }
+        }
+        reject(new Error(msg));
+      };
+
+      xhr.onerror = () => {
+        reject(new Error('Falha de conexão durante o envio do arquivo CSV. Verifique sua rede e tente novamente.'));
+      };
+
+      xhr.ontimeout = () => {
+        reject(new Error('Tempo limite excedido durante o upload do arquivo CSV.'));
+      };
+
+      xhr.send(formData);
     });
   },
 
@@ -275,28 +356,6 @@ const API = {
       }
     }
     return this.request(`/reports/summary-data?${query.toString()}`);
-  },
-
-  // Scans Endpoints
-  async listScans(assetGroupId = null, scanType = null) {
-    let query = [];
-    if (assetGroupId) query.push(`asset_group_id=${assetGroupId}`);
-    if (scanType) query.push(`scan_type=${scanType}`);
-    const qs = query.length ? `?${query.join('&')}` : '';
-    return this.request(`/scans${qs}`);
-  },
-
-  async uploadScan(formData) {
-    return this.request('/scans/upload', {
-      method: 'POST',
-      body: formData
-    });
-  },
-
-  async deleteScan(scanId) {
-    return this.request(`/scans/${scanId}`, {
-      method: 'DELETE'
-    });
   },
 
   // Vulnerability & Host Endpoints
